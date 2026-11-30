@@ -277,9 +277,73 @@ async def prepare_cookies(account_name: str, provider_config, user_cookies: dict
 	return {**waf_cookies, **user_cookies}
 
 
+def authenticate_with_bearer(client, account: AccountConfig, account_name: str, provider_config, headers: dict) -> bool:
+	"""新版 New API 每次运行登录，令牌只保留在本次请求中。"""
+	if not account.has_login_credentials():
+		print(
+			f'[FAILED] {account_name}: Bearer login requires email (username also accepted) and password; old session cookies are no longer supported'
+		)
+		return False
+	response = client.post(
+		f'{provider_config.domain}/api/user/login',
+		headers=headers,
+		json={'username': account.email, 'password': account.password},
+		timeout=30,
+	)
+	try:
+		result = response.json()
+	except ValueError:
+		print(f'[FAILED] {account_name}: Login returned non-JSON response (HTTP {response.status_code})')
+		return False
+	data = result.get('data') if isinstance(result, dict) else None
+	if not isinstance(data, dict) or response.status_code != 200 or result.get('success') is not True:
+		print(f'[FAILED] {account_name}: Bearer login rejected (HTTP {response.status_code})')
+		return False
+	token = data.get('access_token')
+	user = data.get('user')
+	if not isinstance(token, str) or not token or not isinstance(user, dict) or not user.get('id'):
+		print(f'[FAILED] {account_name}: Login did not return an access token and user identity')
+		return False
+	if account.email not in (user.get('username'), user.get('email')):
+		print(f'[FAILED] {account_name}: Login identity does not match configured account')
+		return False
+	headers['Authorization'] = f'Bearer {token}'
+	print(f'[AUTH] {account_name}: Fresh Bearer login verified')
+	return True
+
+
+def get_check_in_status(client, account_name: str, provider_config, headers: dict) -> bool | None:
+	"""返回服务端今日签到状态；查询失败不能当作未签到。"""
+	response = client.get(
+		f'{provider_config.domain}{provider_config.check_in_status_path}', headers=headers, timeout=30
+	)
+	try:
+		result = response.json()
+		data = result.get('data', {})
+		checked = data.get('stats', {}).get('checked_in_today')
+		if (
+			response.status_code == 200
+			and result.get('success') is True
+			and data.get('enabled') is True
+			and isinstance(checked, bool)
+		):
+			return checked
+	except (ValueError, AttributeError, TypeError):
+		pass
+	print(f'[FAILED] {account_name}: Cannot verify daily check-in status (HTTP {response.status_code})')
+	return None
+
+
 def execute_check_in(client, account_name: str, provider_config, headers: dict):
 	"""执行签到请求"""
 	print(f'[NETWORK] {account_name}: Executing check-in')
+	if provider_config.check_in_status_path:
+		checked = get_check_in_status(client, account_name, provider_config, headers)
+		if checked is None:
+			return False
+		if checked:
+			print(f'[SUCCESS] {account_name}: Already checked in today (verified by server)')
+			return True
 
 	checkin_headers = headers.copy()
 	checkin_headers.update({'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'})
@@ -288,6 +352,13 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict):
 	response = client.post(sign_in_url, headers=checkin_headers, timeout=30)
 
 	print(f'[RESPONSE] {account_name}: Response status code {response.status_code}')
+	if provider_config.check_in_status_path:
+		# POST 的 HTTP 200 也可能是 WAF HTML；以服务端状态确认是否到账。
+		if get_check_in_status(client, account_name, provider_config, headers) is True:
+			print(f'[SUCCESS] {account_name}: Check-in successful! (verified by server)')
+			return True
+		print(f'[FAILED] {account_name}: Check-in not confirmed by server')
+		return False
 
 	if response.status_code == 200:
 		try:
@@ -366,7 +437,15 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	all_cookies = None
 	resolved_api_user: str | None = None
 	auth_method = None
-	if account.has_login_credentials():
+	if provider_config.auth_mode == 'bearer':
+		if not account.has_login_credentials():
+			print(
+				f'[FAILED] {account_name}: Configure email (or username) and password; this provider no longer accepts old session cookies'
+			)
+			return False, None, None
+		all_cookies = await prepare_cookies(account_name, provider_config, {})
+		auth_method = 'Bearer login'
+	elif account.has_login_credentials():
 		print(f'[INFO] {account_name}: Attempting email/password login (priority)...')
 		assert account.email is not None and account.password is not None
 		login_result = await login_with_credentials(
@@ -391,7 +470,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
 		auth_method = 'session cookies'
 
-	if not all_cookies:
+	if all_cookies is None:
 		return False, None, None
 
 	print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
@@ -445,7 +524,10 @@ def run_check_in_requests(
 			}
 
 			api_user = api_user_override or account.api_user
-			if api_user:
+			if provider_config.auth_mode == 'bearer':
+				if not authenticate_with_bearer(client, account, account_name, provider_config, headers):
+					return False, None, None
+			elif api_user:
 				headers[provider_config.api_user_key] = api_user
 
 			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
@@ -454,6 +536,7 @@ def run_check_in_requests(
 				print(user_info_before['display'])
 			elif user_info_before:
 				print(user_info_before.get('error', 'Unknown error'))
+				return False, user_info_before, None
 
 			if provider_config.needs_manual_check_in():
 				success = execute_check_in(client, account_name, provider_config, headers)
@@ -635,7 +718,7 @@ async def main():
 	else:
 		print('[INFO] All accounts successful and no balance changes detected, notification skipped')
 
-	sys.exit(0 if success_count > 0 else 1)
+	sys.exit(0 if total_count > 0 and success_count == total_count else 1)
 
 
 def run_main():
