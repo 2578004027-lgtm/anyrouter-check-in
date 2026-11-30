@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 from datetime import datetime
 
 if hasattr(sys.stdout, 'reconfigure'):
@@ -234,10 +235,26 @@ async def login_with_credentials(
 		return None
 
 
+def get_with_retries(client, url: str, headers: dict):
+	"""仅重试读取请求的传输错误、限流和服务端临时错误。"""
+	for attempt in range(3):
+		try:
+			response = client.get(url, headers=headers, timeout=30)
+			if response.status_code not in (429, 500, 502, 503, 504) or attempt == 2:
+				return response
+			response.close()
+		except httpx.TransportError:
+			if attempt == 2:
+				raise
+		print(f'[WARN] Temporary GET failure; retrying ({attempt + 1}/2)')
+		time.sleep(2**attempt)
+	raise RuntimeError('GET retry limit reached')
+
+
 def get_user_info(client, headers, user_info_url: str):
 	"""获取用户信息"""
 	try:
-		response = client.get(user_info_url, headers=headers, timeout=30)
+		response = get_with_retries(client, user_info_url, headers)
 
 		if response.status_code == 200:
 			data = response.json()
@@ -314,9 +331,7 @@ def authenticate_with_bearer(client, account: AccountConfig, account_name: str, 
 
 def get_check_in_status(client, account_name: str, provider_config, headers: dict) -> bool | None:
 	"""返回服务端今日签到状态；查询失败不能当作未签到。"""
-	response = client.get(
-		f'{provider_config.domain}{provider_config.check_in_status_path}', headers=headers, timeout=30
-	)
+	response = get_with_retries(client, f'{provider_config.domain}{provider_config.check_in_status_path}', headers)
 	try:
 		result = response.json()
 		data = result.get('data', {})

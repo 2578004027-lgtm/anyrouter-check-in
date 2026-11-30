@@ -155,3 +155,38 @@ async def test_workflow_fails_if_any_account_fails(monkeypatch, results, exit_co
 	with pytest.raises(SystemExit) as exc:
 		await checkin.main()
 	assert exc.value.code == exit_code
+
+
+@pytest.mark.parametrize('failure', ['timeout', 'server_error'])
+def test_transient_reads_retry_and_recover(monkeypatch, failure):
+	calls = []
+	delays = []
+	monkeypatch.setattr(checkin.time, 'sleep', delays.append)
+
+	def handle(request):
+		calls.append(request.method)
+		if len(calls) < 3:
+			if failure == 'timeout':
+				raise httpx.ReadTimeout('temporary', request=request)
+			return httpx.Response(503)
+		return httpx.Response(200, json={'success': True, 'data': {'quota': 12500000}})
+
+	with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+		result = checkin.get_user_info(client, {}, 'https://example.test/api/user/self')
+	assert result['success'] is True
+	assert calls == ['GET', 'GET', 'GET']
+	assert delays == [1, 2]
+
+
+@pytest.mark.parametrize('status,expected_calls', [(401, 1), (429, 3), (503, 3)])
+def test_read_retries_are_bounded_and_do_not_retry_auth(monkeypatch, status, expected_calls):
+	calls = []
+	monkeypatch.setattr(checkin.time, 'sleep', lambda seconds: None)
+
+	def handle(request):
+		calls.append(request.method)
+		return httpx.Response(status)
+
+	with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+		assert checkin.get_user_info(client, {}, 'https://example.test/api/user/self')['success'] is False
+	assert len(calls) == expected_calls
