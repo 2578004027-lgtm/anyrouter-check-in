@@ -3,8 +3,6 @@ concurrency:
   group: anyrouter-checkin-${{ github.ref }}
   cancel-in-progress: false
 on:
-  schedule:
-    - cron: '0 */6 * * *'
   workflow_dispatch:
     inputs:
       debug:
@@ -136,7 +134,7 @@ jobs:
         BARK_KEY: ${{ secrets.BARK_KEY }}
         BARK_SERVER: ${{ secrets.BARK_SERVER }}
       run: |
-        xvfb-run -a --server-args="-screen 0 1920x1080x24" uv run checkin.py
+        xvfb-run -a --server-args="-screen 0 1920x1080x24" uv run python scripts/verify_browser_session.py
 
     - name: 保存加密登录缓存
       if: always() && hashFiles('.auth_cache.enc') != ''
