@@ -3,14 +3,18 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from cryptography.fernet import Fernet
 
 import checkin
+from utils.auth_cache import AuthTokenCache
 from utils.config import AccountConfig, AppConfig, ProviderConfig
 
 
 @pytest.fixture
 def profile_api(monkeypatch):
 	monkeypatch.delenv('PROVIDERS', raising=False)
+	monkeypatch.delenv('AUTH_CACHE_KEY', raising=False)
+	monkeypatch.delenv('AUTH_CACHE_PATH', raising=False)
 	state = {'checked': False, 'posts': 0, 'calls': [], 'login': 'valid', 'post': 'valid', 'status': 'valid'}
 
 	def handle(request):
@@ -24,18 +28,35 @@ def profile_api(monkeypatch):
 				return httpx.Response(200, json={'success': False, 'data': None})
 			if state['login'] == 'list':
 				return httpx.Response(200, json=[])
+			if state['login'] == 'session_limit':
+				return httpx.Response(409, json={'success': False, 'code': 'AUTH_SESSION_LIMIT', 'message': 'Conflict'})
 			data = {'access_token': 'fixture-token', 'user': {'id': 42, 'username': 'fixture'}}
 			if state['login'] == 'wrong_identity':
 				data['user']['username'] = 'someone-else'
 			if state['login'] == 'missing_token':
 				data.pop('access_token')
 			return httpx.Response(200, json={'success': True, 'data': data})
-		assert request.headers.get('Authorization') == 'Bearer fixture-token'
+		authorized = request.headers.get(
+			'Authorization'
+		) == 'Bearer fixture-token' or 'session=valid-browser' in request.headers.get('Cookie', '')
+		if path == '/api/user/self' and not authorized:
+			return httpx.Response(401, json={'success': False})
+		assert authorized
 		assert 'new-api-user' not in request.headers
 		if path == '/api/user/self':
+			if state.get('self') == 'server_error':
+				return httpx.Response(503, json={'success': False})
 			return httpx.Response(
 				200,
-				json={'success': True, 'data': {'quota': 50000000 + int(state['checked']) * 12500000, 'used_quota': 0}},
+				json={
+					'success': True,
+					'data': {
+						'id': 42,
+						'username': state.get('username', 'fixture'),
+						'quota': 50000000 + int(state['checked']) * 12500000,
+						'used_quota': 0,
+					},
+				},
 			)
 		assert path == '/api/user/checkin'
 		if request.method == 'POST':
@@ -93,6 +114,85 @@ def test_already_checked_in_does_not_post(profile_api):
 	assert profile_api['posts'] == 0
 
 
+@pytest.fixture
+def encrypted_cache(monkeypatch, tmp_path, profile_api):
+	key = Fernet.generate_key().decode()
+	path = tmp_path / 'tokens.enc'
+	monkeypatch.setenv('AUTH_CACHE_KEY', key)
+	monkeypatch.setenv('AUTH_CACHE_PATH', str(path))
+	return path, key
+
+
+def test_cached_session_reused_without_creating_another_login(profile_api, encrypted_cache):
+	assert run_profile()[0] is True
+	path, key = encrypted_cache
+	assert b'fixture-token' not in path.read_bytes()
+	assert b'fixture-password' not in path.read_bytes()
+	assert AuthTokenCache(path, key).get('https://anyrouter.top', 'fixture') == 'fixture-token'
+	assert AuthTokenCache(path, key).get('https://different.test', 'fixture') is None
+	profile_api['calls'].clear()
+	profile_api['login'] = 'session_limit'
+	assert run_profile()[0] is True
+	assert ('POST', '/api/user/login') not in profile_api['calls']
+
+
+def test_expired_cached_session_creates_only_one_new_login(profile_api, encrypted_cache):
+	path, key = encrypted_cache
+	AuthTokenCache(path, key).put('https://anyrouter.top', 'fixture', 'expired')
+	assert run_profile()[0] is True
+	assert profile_api['calls'][:2] == [('GET', '/api/user/self'), ('POST', '/api/user/login')]
+	assert profile_api['calls'].count(('POST', '/api/user/login')) == 1
+	assert AuthTokenCache(path, key).get('https://anyrouter.top', 'fixture') == 'fixture-token'
+
+
+def test_transient_profile_error_preserves_cache_without_new_login(profile_api, encrypted_cache, monkeypatch):
+	path, key = encrypted_cache
+	AuthTokenCache(path, key).put('https://anyrouter.top', 'fixture', 'fixture-token')
+	profile_api['self'] = 'server_error'
+	monkeypatch.setattr(checkin.time, 'sleep', lambda _: None)
+	assert run_profile()[0] is False
+	assert ('POST', '/api/user/login') not in profile_api['calls']
+	assert AuthTokenCache(path, key).get('https://anyrouter.top', 'fixture') == 'fixture-token'
+
+
+def test_unreadable_cache_stops_without_creating_sessions(profile_api, encrypted_cache):
+	path, _ = encrypted_cache
+	path.write_bytes(b'not a valid encrypted cache')
+	assert run_profile()[0] is False
+	assert profile_api['calls'] == []
+
+
+def test_session_limit_reports_action_without_retry(profile_api, capsys):
+	profile_api['login'] = 'session_limit'
+	assert run_profile()[0] is False
+	assert profile_api['calls'] == [('POST', '/api/user/login')]
+	output = capsys.readouterr().out
+	assert 'AUTH_SESSION_LIMIT' in output and 'end an unused session' in output
+	assert 'fixture-password' not in output and 'fixture-token' not in output
+
+
+@pytest.mark.parametrize('method', ['access_token', 'cookies'])
+def test_existing_browser_session_works_without_password(profile_api, encrypted_cache, method):
+	cookies = {'session': 'valid-browser'} if method == 'cookies' else {}
+	account = AccountConfig(
+		cookies=cookies, email='fixture', access_token='fixture-token' if method == 'access_token' else None
+	)
+	assert checkin.run_check_in_requests(
+		cookies, account, 'fixture', AppConfig.load_from_env().get_provider('anyrouter')
+	)[0]
+	assert ('POST', '/api/user/login') not in profile_api['calls']
+
+
+def test_browser_session_for_wrong_account_never_checks_in(profile_api):
+	profile_api['username'] = 'someone-else'
+	account = AccountConfig(cookies=None, email='fixture', access_token='fixture-token')
+	assert (
+		checkin.run_check_in_requests({}, account, 'fixture', AppConfig.load_from_env().get_provider('anyrouter'))[0]
+		is False
+	)
+	assert profile_api['calls'] == [('GET', '/api/user/self')]
+
+
 @pytest.mark.parametrize('mode', ['html', 'rejected', 'list', 'missing_token', 'wrong_identity'])
 def test_invalid_login_stops_before_account_requests(profile_api, mode):
 	profile_api['login'] = mode
@@ -124,12 +224,13 @@ async def test_bearer_without_waf_cookies_can_run(profile_api, monkeypatch):
 	)[0]
 
 
-async def test_old_cookies_require_migration(profile_api):
+async def test_invalid_old_cookies_do_not_create_a_session(profile_api, monkeypatch):
+	monkeypatch.setattr(checkin, 'prepare_cookies', AsyncMock(return_value={'session': 'old'}))
 	result = await checkin.check_in_account(
 		AccountConfig(cookies={'session': 'old'}, api_user='42'), 0, AppConfig.load_from_env()
 	)
 	assert result[0] is False
-	assert profile_api['calls'] == []
+	assert profile_api['calls'] == [('GET', '/api/user/self')]
 
 
 def test_other_provider_retains_session_protocol(monkeypatch):

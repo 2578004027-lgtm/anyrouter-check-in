@@ -5,7 +5,7 @@
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Literal
 
 
@@ -161,6 +161,7 @@ class AccountConfig:
 	name: str | None = None
 	email: str | None = None
 	password: str | None = None
+	access_token: str | None = field(default=None, repr=False)
 
 	@classmethod
 	def from_dict(cls, data: dict, index: int) -> 'AccountConfig':
@@ -175,6 +176,7 @@ class AccountConfig:
 			name=name if name else None,
 			email=data.get('email'),
 			password=data.get('password'),
+			access_token=data.get('access_token'),
 		)
 
 	def has_login_credentials(self) -> bool:
@@ -213,17 +215,19 @@ def load_accounts_config() -> list[AccountConfig] | None:
 
 			if 'api_user' not in account_dict:
 				has_login = account_dict.get('email') and account_dict.get('password')
-				if not has_login:
-					print(
-						f'ERROR: Account {i + 1} missing required field (api_user) - only email+password login can omit it'
-					)
+				has_browser_auth = account_dict.get('email') and (
+					account_dict.get('access_token') or account_dict.get('cookies')
+				)
+				if not has_login and not has_browser_auth:
+					print(f'ERROR: Account {i + 1} needs api_user or email with password/access_token/cookies')
 					return None
 
 			has_cookies = 'cookies' in account_dict and account_dict['cookies']
 			has_login = account_dict.get('email') and account_dict.get('password')
+			has_token = account_dict.get('email') and account_dict.get('access_token')
 
-			if not has_cookies and not has_login:
-				print(f'ERROR: Account {i + 1} must have either cookies or email+password')
+			if not has_cookies and not has_login and not has_token:
+				print(f'ERROR: Account {i + 1} must have cookies, email+access_token, or email+password')
 				return None
 
 			if 'name' in account_dict and not account_dict['name']:

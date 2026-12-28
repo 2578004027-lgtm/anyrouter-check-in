@@ -1,4 +1,7 @@
 name: AnyRouter 自动签到
+concurrency:
+  group: anyrouter-checkin-${{ github.ref }}
+  cancel-in-progress: false
 on:
   schedule:
     - cron: '0 */6 * * *'
@@ -18,6 +21,7 @@ jobs:
       PYTHONIOENCODING: utf-8
       PYTHONUNBUFFERED: 1
       DEBUG_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.debug == 'true' && 'true' || 'false' }}
+      AUTH_CACHE_PATH: .auth_cache.enc
     steps:
     - uses: actions/checkout@v6
 
@@ -88,8 +92,26 @@ jobs:
         PROXY_REQUIRED: false
       run: bash scripts/setup_mihomo_proxy.sh
 
+    - name: 检查登录缓存密钥
+      env:
+        AUTH_CACHE_KEY: ${{ secrets.AUTH_CACHE_KEY }}
+      run: |
+        if [ -z "$AUTH_CACHE_KEY" ]; then
+          echo "AUTH_CACHE_KEY is required to reuse login sessions. Configure it before running."
+          exit 1
+        fi
+
+    - name: 恢复加密登录缓存
+      uses: actions/cache/restore@v5
+      with:
+        path: .auth_cache.enc
+        key: auth-tokens-v1-${{ github.ref_name }}-${{ github.run_id }}
+        restore-keys: |
+          auth-tokens-v1-${{ github.ref_name }}-
+
     - name: 执行签到
       env:
+        AUTH_CACHE_KEY: ${{ secrets.AUTH_CACHE_KEY }}
         DEBUG_MODE: ${{ env.DEBUG_MODE }}
         CHECKIN_HEADLESS: false
         CHECKIN_HUMANIZE: true
@@ -115,6 +137,13 @@ jobs:
         BARK_SERVER: ${{ secrets.BARK_SERVER }}
       run: |
         xvfb-run -a --server-args="-screen 0 1920x1080x24" uv run checkin.py
+
+    - name: 保存加密登录缓存
+      if: always() && hashFiles('.auth_cache.enc') != ''
+      uses: actions/cache/save@v5
+      with:
+        path: .auth_cache.enc
+        key: auth-tokens-v1-${{ github.ref_name }}-${{ github.run_id }}
 
     - name: 上传调试截图
       if: always() && env.DEBUG_MODE == 'true'

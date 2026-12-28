@@ -20,6 +20,7 @@ import httpx
 from cloakbrowser import launch_async
 from dotenv import load_dotenv
 
+from utils.auth_cache import AuthTokenCache
 from utils.browser import (
 	BrowserLoginResult,
 	has_session_cookie,
@@ -264,11 +265,18 @@ def get_user_info(client, headers, user_info_url: str):
 				used_quota = round(user_data.get('used_quota', 0) / 500000, 2)
 				return {
 					'success': True,
+					'id': user_data.get('id'),
+					'username': user_data.get('username'),
+					'email': user_data.get('email'),
 					'quota': quota,
 					'used_quota': used_quota,
 					'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
 				}
-		return {'success': False, 'error': f'Failed to get user info: HTTP {response.status_code}'}
+		return {
+			'success': False,
+			'error': f'Failed to get user info: HTTP {response.status_code}',
+			'status_code': response.status_code,
+		}
 	except Exception as e:
 		return {'success': False, 'error': f'Failed to get user info: {str(e)[:50]}...'}
 
@@ -294,13 +302,21 @@ async def prepare_cookies(account_name: str, provider_config, user_cookies: dict
 	return {**waf_cookies, **user_cookies}
 
 
-def authenticate_with_bearer(client, account: AccountConfig, account_name: str, provider_config, headers: dict) -> bool:
+def authenticate_with_bearer(
+	client,
+	account: AccountConfig,
+	account_name: str,
+	provider_config,
+	headers: dict,
+	token_cache: AuthTokenCache | None = None,
+) -> bool:
 	"""新版 New API 每次运行登录，令牌只保留在本次请求中。"""
 	if not account.has_login_credentials():
 		print(
 			f'[FAILED] {account_name}: Bearer login requires email (username also accepted) and password; old session cookies are no longer supported'
 		)
 		return False
+	assert account.email is not None
 	response = client.post(
 		f'{provider_config.domain}/api/user/login',
 		headers=headers,
@@ -314,6 +330,12 @@ def authenticate_with_bearer(client, account: AccountConfig, account_name: str, 
 		return False
 	data = result.get('data') if isinstance(result, dict) else None
 	if not isinstance(data, dict) or response.status_code != 200 or result.get('success') is not True:
+		if isinstance(result, dict) and result.get('code') == 'AUTH_SESSION_LIMIT':
+			print(
+				f'[FAILED] {account_name}: Active session limit reached (AUTH_SESSION_LIMIT); '
+				'end an unused session in account settings, then retry'
+			)
+			return False
 		print(f'[FAILED] {account_name}: Bearer login rejected (HTTP {response.status_code})')
 		return False
 	token = data.get('access_token')
@@ -325,6 +347,8 @@ def authenticate_with_bearer(client, account: AccountConfig, account_name: str, 
 		print(f'[FAILED] {account_name}: Login identity does not match configured account')
 		return False
 	headers['Authorization'] = f'Bearer {token}'
+	if token_cache is not None:
+		token_cache.put(provider_config.domain, account.email, token)
 	print(f'[AUTH] {account_name}: Fresh Bearer login verified')
 	return True
 
@@ -453,12 +477,12 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	resolved_api_user: str | None = None
 	auth_method = None
 	if provider_config.auth_mode == 'bearer':
-		if not account.has_login_credentials():
+		if not account.has_login_credentials() and not account.access_token and not account.cookies:
 			print(
-				f'[FAILED] {account_name}: Configure email (or username) and password; this provider no longer accepts old session cookies'
+				f'[FAILED] {account_name}: Configure an existing access_token/cookies or email (username) and password'
 			)
 			return False, None, None
-		all_cookies = await prepare_cookies(account_name, provider_config, {})
+		all_cookies = await prepare_cookies(account_name, provider_config, parse_cookies(account.cookies) or {})
 		auth_method = 'Bearer login'
 	elif account.has_login_credentials():
 		print(f'[INFO] {account_name}: Attempting email/password login (priority)...')
@@ -539,14 +563,63 @@ def run_check_in_requests(
 			}
 
 			api_user = api_user_override or account.api_user
+			user_info_before = None
+			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
 			if provider_config.auth_mode == 'bearer':
-				if not authenticate_with_bearer(client, account, account_name, provider_config, headers):
-					return False, None, None
+				token_cache = AuthTokenCache.from_env()
+				cache_identity = account.email or account.api_user or account.name or ''
+				cached_token = token_cache.get(provider_config.domain, cache_identity) if token_cache else None
+				candidates: list[tuple[str | None, str]] = []
+				if account.access_token:
+					candidates.append((account.access_token, 'provided token'))
+				if cached_token and cached_token != account.access_token:
+					candidates.append((cached_token, 'cached token'))
+				if account.cookies:
+					candidates.append((None, 'provided cookies'))
+				for token, source in candidates:
+					if token:
+						headers['Authorization'] = f'Bearer {token}'
+					else:
+						headers.pop('Authorization', None)
+						if api_user:
+							headers[provider_config.api_user_key] = api_user
+					user_info_before = get_user_info(client, headers, user_info_url)
+					if user_info_before.get('success'):
+						if source.startswith('provided'):
+							identity_matches = (
+								account.email in (user_info_before.get('username'), user_info_before.get('email'))
+								if account.email
+								else bool(api_user and str(user_info_before.get('id')) == str(api_user))
+							)
+							if not identity_matches:
+								print(
+									f'[FAILED] {account_name}: Browser session identity does not match configured account'
+								)
+								return False, None, None
+							if token and token_cache:
+								token_cache.put(provider_config.domain, cache_identity, token)
+						print(f'[AUTH] {account_name}: Reused login session (verified by server)')
+						break
+					elif user_info_before.get('status_code') == 401:
+						# Only an explicit authentication failure invalidates the cached session.
+						if source == 'cached token' and token_cache:
+							token_cache.remove(provider_config.domain, cache_identity)
+						headers.pop('Authorization', None)
+						user_info_before = None
+						print(f'[AUTH] {account_name}: Existing session expired (HTTP 401)')
+					else:
+						break
+				if user_info_before is None:
+					headers.pop(provider_config.api_user_key, None)
+					if not authenticate_with_bearer(
+						client, account, account_name, provider_config, headers, token_cache
+					):
+						return False, None, None
 			elif api_user:
 				headers[provider_config.api_user_key] = api_user
 
-			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
-			user_info_before = get_user_info(client, headers, user_info_url)
+			if user_info_before is None:
+				user_info_before = get_user_info(client, headers, user_info_url)
 			if user_info_before and user_info_before.get('success'):
 				print(user_info_before['display'])
 			elif user_info_before:

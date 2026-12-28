@@ -31,9 +31,23 @@
 ### 2. 获取账号信息
 
 **AnyRouter 新版（2026-11-30）**：签到位于“个人资料 → 每日签到”。请在账号配置中填写
-`email`（也接受用户名）和 `password`。脚本每次运行通过 `/api/user/login` 获取临时 Bearer Token，
-调用 `/api/user/checkin`，并查询服务端 `checked_in_today` 确认结果。旧 `session` Cookie 已不适用。
-已经签到的账号会直接跳过提交；令牌不会写入日志或缓存。账号密码仅放在 GitHub Environment Secret 中。
+`email`（也接受用户名）和 `password`。首次登录后，脚本加密保存 Bearer Token；后续运行先复用并验证会话，
+仅在服务器明确返回 401 时重新登录。签到调用 `/api/user/checkin`，并查询服务端 `checked_in_today` 确认结果。
+已经签到的账号会跳过提交。网络故障和服务器错误不会创建新会话。
+
+若出现 `AUTH_SESSION_LIMIT`，说明账号的登录会话已满。可以在账户的会话管理中结束不用的旧会话，
+或者直接复用已经登录的浏览器会话：在 `ANYROUTER_ACCOUNTS` 对应账号中填写 `email` 和 `access_token`，
+也支持填写实际有效的 `cookies`。脚本会先验证会话属于该账号，再执行签到；无需再次提交密码。
+新版页面可能用 Bearer Token 而非 Cookie，不能将普通防护 Cookie 当作已登录凭据。
+
+GitHub 的 `production` 环境还需配置 `AUTH_CACHE_KEY`，用于加密 `.auth_cache.enc`。可在本机运行：
+
+```sh
+uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())" | gh secret set AUTH_CACHE_KEY --repo OWNER/REPO --env production
+```
+
+密钥保留在 Environment Secret，缓存仅保存认证加密后的内容，令牌不会写入日志。不要把 Cookie、令牌或密钥贴入聊天、Issue 或代码。
+轮换密钥时需同时删除旧加密缓存。工作流按分支串行运行，避免同时登录和覆盖缓存。
 
 以下 Cookie 获取方法仅适用于仍使用 session 认证的其它服务商：
 
