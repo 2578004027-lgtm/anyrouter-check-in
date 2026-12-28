@@ -32,12 +32,13 @@
 
 **AnyRouter 新版（2026-11-30）**：签到位于“个人资料 → 每日签到”。请在账号配置中填写
 `email`（也接受用户名）和 `password`。首次登录后，脚本加密保存 Bearer Token；后续运行先复用并验证会话，
-仅在服务器明确返回 401 时重新登录。签到调用 `/api/user/checkin`，并查询服务端 `checked_in_today` 确认结果。
+访问令牌过期时先通过现有 `new_api_refresh` Cookie 调用 `/api/user/auth/refresh` 续期，
+仅在现有登录态明确失效后重新登录。签到调用 `/api/user/checkin`，并查询服务端 `checked_in_today` 确认结果。
 已经签到的账号会跳过提交。网络故障和服务器错误不会创建新会话。
 
 若出现 `AUTH_SESSION_LIMIT`，说明账号的登录会话已满。可以在账户的会话管理中结束不用的旧会话，
 或者直接复用已经登录的浏览器会话：在 `ANYROUTER_ACCOUNTS` 对应账号中填写 `email` 和 `access_token`，
-也支持填写实际有效的 `cookies`。脚本会先验证会话属于该账号，再执行签到；无需再次提交密码。
+也支持填写实际有效的 `cookies`（包括 `new_api_refresh`）。脚本会先验证会话属于该账号，再执行签到；无需再次提交密码。
 新版页面可能用 Bearer Token 而非 Cookie，不能将普通防护 Cookie 当作已登录凭据。
 
 GitHub 的 `production` 环境还需配置 `AUTH_CACHE_KEY`，用于加密 `.auth_cache.enc`。可在本机运行：

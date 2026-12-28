@@ -20,6 +20,22 @@ def profile_api(monkeypatch):
 	def handle(request):
 		path = request.url.path
 		state['calls'].append((request.method, path))
+		if path == '/api/user/auth/refresh':
+			if state.get('refresh') == 'server_error':
+				return httpx.Response(503, json={'success': False})
+			if 'new_api_refresh=valid-refresh' not in request.headers.get('Cookie', ''):
+				return httpx.Response(401, json={'success': False})
+			return httpx.Response(
+				200,
+				headers={'Set-Cookie': 'new_api_refresh=rotated-refresh; Path=/api/user/auth; HttpOnly'},
+				json={
+					'success': True,
+					'data': {
+						'access_token': 'fixture-token',
+						'user': {'id': 42, 'username': state.get('refresh_user', 'fixture')},
+					},
+				},
+			)
 		if path == '/api/user/login':
 			assert json.loads(request.content) == {'username': 'fixture', 'password': 'fixture-password'}
 			if state['login'] == 'html':
@@ -191,6 +207,39 @@ def test_browser_session_for_wrong_account_never_checks_in(profile_api):
 		is False
 	)
 	assert profile_api['calls'] == [('GET', '/api/user/self')]
+
+
+def test_expired_access_token_refreshes_existing_session_without_login(profile_api, encrypted_cache):
+	path, key = encrypted_cache
+	AuthTokenCache(path, key).put('https://anyrouter.top', 'fixture', 'expired', refresh_token='valid-refresh')
+	profile_api['login'] = 'session_limit'
+	assert run_profile()[0]
+	assert profile_api['calls'][:2] == [('GET', '/api/user/self'), ('POST', '/api/user/auth/refresh')]
+	assert ('POST', '/api/user/login') not in profile_api['calls']
+	cache = AuthTokenCache(path, key)
+	assert cache.get_refresh('https://anyrouter.top', 'fixture') == 'rotated-refresh'
+	assert b'rotated-refresh' not in path.read_bytes()
+
+
+def test_browser_refresh_cookie_only_works_without_password(profile_api, encrypted_cache):
+	account = AccountConfig(cookies={'new_api_refresh': 'valid-refresh'}, email='fixture')
+	assert checkin.run_check_in_requests(
+		account.cookies, account, 'fixture', AppConfig.load_from_env().get_provider('anyrouter')
+	)[0]
+	assert profile_api['calls'][0] == ('POST', '/api/user/auth/refresh')
+	assert ('POST', '/api/user/login') not in profile_api['calls']
+
+
+@pytest.mark.parametrize('failure', ['server_error', 'wrong_identity'])
+def test_failed_refresh_does_not_fall_back_to_new_login(profile_api, encrypted_cache, failure):
+	path, key = encrypted_cache
+	AuthTokenCache(path, key).put('https://anyrouter.top', 'fixture', 'expired', refresh_token='valid-refresh')
+	if failure == 'wrong_identity':
+		profile_api['refresh_user'] = 'someone-else'
+	else:
+		profile_api['refresh'] = failure
+	assert run_profile()[0] is False
+	assert ('POST', '/api/user/login') not in profile_api['calls']
 
 
 @pytest.mark.parametrize('mode', ['html', 'rejected', 'list', 'missing_token', 'wrong_identity'])

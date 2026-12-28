@@ -10,6 +10,7 @@ import os
 import sys
 import time
 from datetime import datetime
+from urllib.parse import urlsplit
 
 if hasattr(sys.stdout, 'reconfigure'):
 	sys.stdout.reconfigure(line_buffering=True)
@@ -302,6 +303,52 @@ async def prepare_cookies(account_name: str, provider_config, user_cookies: dict
 	return {**waf_cookies, **user_cookies}
 
 
+def cache_bearer_session(client, token_cache, provider_config, identity: str, token: str) -> None:
+	if token_cache is None:
+		return
+	host = urlsplit(provider_config.domain).hostname
+	refresh_token = next(
+		(
+			cookie.value
+			for cookie in client.cookies.jar
+			if cookie.name == 'new_api_refresh'
+			and cookie.domain.lstrip('.') == host
+			and cookie.path == '/api/user/auth'
+		),
+		None,
+	)
+	token_cache.put(provider_config.domain, identity, token, refresh_token=refresh_token)
+
+
+def refresh_bearer_session(
+	client, account: AccountConfig, account_name: str, provider_config, headers: dict, token_cache
+) -> bool | None:
+	"""Renew an existing browser session; None means stop without creating a new login."""
+	headers.pop('Authorization', None)
+	response = client.post(f'{provider_config.domain}/api/user/auth/refresh', headers=headers, timeout=30)
+	if response.status_code == 401:
+		print(f'[AUTH] {account_name}: Existing refresh session expired (HTTP 401)')
+		return False
+	try:
+		result = response.json()
+		data = result.get('data', {})
+		user = data.get('user', {})
+		token = data.get('access_token')
+		valid = response.status_code == 200 and result.get('success') is True and isinstance(token, str) and bool(token)
+		valid = valid and bool(user.get('id')) and account.email in (user.get('username'), user.get('email'))
+	except (ValueError, TypeError, AttributeError):
+		valid = False
+	if not valid:
+		print(
+			f'[FAILED] {account_name}: Session refresh not verified (HTTP {response.status_code}); no new login attempted'
+		)
+		return None
+	headers['Authorization'] = f'Bearer {token}'
+	cache_bearer_session(client, token_cache, provider_config, account.email or '', token)
+	print(f'[AUTH] {account_name}: Existing session refreshed (verified identity)')
+	return True
+
+
 def authenticate_with_bearer(
 	client,
 	account: AccountConfig,
@@ -310,7 +357,7 @@ def authenticate_with_bearer(
 	headers: dict,
 	token_cache: AuthTokenCache | None = None,
 ) -> bool:
-	"""新版 New API 每次运行登录，令牌只保留在本次请求中。"""
+	"""Create a login only when no usable existing session remains."""
 	if not account.has_login_credentials():
 		print(
 			f'[FAILED] {account_name}: Bearer login requires email (username also accepted) and password; old session cookies are no longer supported'
@@ -347,8 +394,7 @@ def authenticate_with_bearer(
 		print(f'[FAILED] {account_name}: Login identity does not match configured account')
 		return False
 	headers['Authorization'] = f'Bearer {token}'
-	if token_cache is not None:
-		token_cache.put(provider_config.domain, account.email, token)
+	cache_bearer_session(client, token_cache, provider_config, account.email, token)
 	print(f'[AUTH] {account_name}: Fresh Bearer login verified')
 	return True
 
@@ -547,7 +593,9 @@ def run_check_in_requests(
 			print(f'[WARN] {account_name}: Provider requires proxy but CHECKIN_PROXY_URL is not set')
 
 		with httpx.Client(**client_kwargs) as client:
-			client.cookies.update(all_cookies)
+			request_cookies = dict(all_cookies)
+			provided_refresh = request_cookies.pop('new_api_refresh', None)
+			client.cookies.update(request_cookies)
 
 			headers = {
 				'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36',
@@ -569,12 +617,22 @@ def run_check_in_requests(
 				token_cache = AuthTokenCache.from_env()
 				cache_identity = account.email or account.api_user or account.name or ''
 				cached_token = token_cache.get(provider_config.domain, cache_identity) if token_cache else None
+				refresh_token = (
+					token_cache.get_refresh(provider_config.domain, cache_identity) if token_cache else None
+				) or provided_refresh
+				if refresh_token:
+					client.cookies.set(
+						'new_api_refresh',
+						refresh_token,
+						domain=urlsplit(provider_config.domain).hostname,
+						path='/api/user/auth',
+					)
 				candidates: list[tuple[str | None, str]] = []
 				if account.access_token:
 					candidates.append((account.access_token, 'provided token'))
 				if cached_token and cached_token != account.access_token:
 					candidates.append((cached_token, 'cached token'))
-				if account.cookies:
+				if any(name != 'new_api_refresh' for name in (parse_cookies(account.cookies) or {})):
 					candidates.append((None, 'provided cookies'))
 				for token, source in candidates:
 					if token:
@@ -596,8 +654,8 @@ def run_check_in_requests(
 									f'[FAILED] {account_name}: Browser session identity does not match configured account'
 								)
 								return False, None, None
-							if token and token_cache:
-								token_cache.put(provider_config.domain, cache_identity, token)
+							if token:
+								cache_bearer_session(client, token_cache, provider_config, cache_identity, token)
 						print(f'[AUTH] {account_name}: Reused login session (verified by server)')
 						break
 					elif user_info_before.get('status_code') == 401:
@@ -611,7 +669,14 @@ def run_check_in_requests(
 						break
 				if user_info_before is None:
 					headers.pop(provider_config.api_user_key, None)
-					if not authenticate_with_bearer(
+					refreshed = (
+						refresh_bearer_session(client, account, account_name, provider_config, headers, token_cache)
+						if refresh_token
+						else False
+					)
+					if refreshed is None:
+						return False, None, None
+					if not refreshed and not authenticate_with_bearer(
 						client, account, account_name, provider_config, headers, token_cache
 					):
 						return False, None, None
