@@ -14,7 +14,7 @@ jobs:
           ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}
         shell: python
         run: |
-          import json, os, urllib.request, urllib.error
+          import json, os, re, html, urllib.request, urllib.error
           accounts = json.loads(os.environ['ANYROUTER_ACCOUNTS'])
           account = next(a for a in accounts if a.get('provider', 'anyrouter') == 'anyrouter')
           username = account.get('email') or account.get('username')
@@ -41,7 +41,12 @@ jobs:
               try:
                   obj = json.loads(raw)
               except ValueError:
-                  print('Non-JSON response; no body logged')
+                  text = raw.decode('utf-8', errors='replace')
+                  title = re.search(r'<title[^>]*>(.*?)</title>', text, re.I | re.S)
+                  print('HTML_TITLE', clean(html.unescape(title.group(1))) if title else '(none)')
+                  visible = re.sub(r'<(script|style)\b[^>]*>.*?</\1>', '', text, flags=re.I | re.S)
+                  visible = html.unescape(re.sub(r'<[^>]+>', ' ', visible))
+                  print('HTML_TEXT', clean(' '.join(visible.split()))[:600])
                   return
               if not isinstance(obj, dict):
                   print('Response type:', type(obj).__name__)
@@ -58,7 +63,4 @@ jobs:
                       if isinstance(data.get(key), (str, int, float, bool)):
                           print(key, clean(data[key]))
           request('/api/status')
-          if username and password:
-              request('/api/user/login', {'username': username, 'password': password})
-          else:
-              print('No password credentials configured; login skipped')
+          print('Read-only follow-up; no login attempt')
