@@ -14,7 +14,7 @@ jobs:
           ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}
         shell: python
         run: |
-          import json, os, re, html, urllib.request, urllib.error
+          import json, os, re, html, gzip, urllib.request, urllib.error
           accounts = json.loads(os.environ['ANYROUTER_ACCOUNTS'])
           account = next(a for a in accounts if a.get('provider', 'anyrouter') == 'anyrouter')
           username = account.get('email') or account.get('username')
@@ -37,6 +37,8 @@ jobs:
                   print(path, type(error).__name__, clean(error))
                   return
               raw = response.read(100000)
+              if raw.startswith(b'\x1f\x8b'):
+                  raw = gzip.decompress(raw)
               print(path, 'HTTP', response.status, 'CONTENT-TYPE', response.headers.get('Content-Type'))
               try:
                   obj = json.loads(raw)
