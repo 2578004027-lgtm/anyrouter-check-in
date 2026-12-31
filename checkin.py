@@ -761,7 +761,14 @@ async def main():
 	need_notify = False
 	balance_changed = False
 
+	# Space out independent browser logins. Each account still submits credentials only once.
+	interval = int(os.getenv('ANYROUTER_INTERVAL_SECONDS', '0'))
+	previous_start: float | None = None
 	for i, account in enumerate(accounts):
+		if account.provider == 'anyrouter' and interval > 0:
+			if previous_start is not None:
+				await asyncio.sleep(max(0.0, previous_start + interval - time.monotonic()))
+			previous_start = time.monotonic()
 		account_key = f'account_{i + 1}'
 		try:
 			success, user_info_before, user_info_after = await check_in_account(account, i, app_config)

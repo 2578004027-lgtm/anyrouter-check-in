@@ -90,3 +90,5 @@ async def test_password_login_and_scoped_logout(case, capsys):
 	assert ('[LOGOUT]' in out) == (case not in ('session_limit', 'failed_logout'))
 	if case == 'session_limit':
 		assert 'AUTH_SESSION_LIMIT' in out
+	if case == 'failed_check':
+		assert 'HTTP 503' in out

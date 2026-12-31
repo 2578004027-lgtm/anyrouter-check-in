@@ -3,7 +3,7 @@
 import re
 from urllib.parse import urlsplit
 
-from playwright.async_api import Page, async_playwright
+from playwright.async_api import Page, Response, async_playwright
 
 from utils.config import AccountConfig
 
@@ -79,7 +79,7 @@ async def sign_out_current(page: Page) -> None:
 			'xpath=ancestor::*[.//button[normalize-space(.)="取消" or normalize-space(.)="Cancel"]][1]'
 		)
 	await dialog.get_by_role('button', name=LOGOUT).click()
-	await page.wait_for_url(SIGN_IN, wait_until='domcontentloaded')
+	await page.wait_for_url(SIGN_IN, wait_until='commit')
 	await page.get_by_role('button', name=re.compile(r'^(登录|Sign in|Log in)$', re.I)).wait_for(state='visible')
 
 
@@ -89,6 +89,21 @@ async def process_page(page: Page, account: AccountConfig, name: str) -> bool:
 	verified = False
 	signed_out = False
 	step = 'open login'
+	# Record status codes only. Do not store response bodies, cookies or request data.
+	failures: set[int] = set()
+
+	def note_failure(response: Response) -> None:
+		if (
+			response.url.startswith(ORIGIN + '/')
+			and response.request.resource_type in ('xhr', 'fetch', 'document')
+			and response.status >= 400
+		):
+			failures.add(response.status)
+
+	def diagnosis() -> str:
+		return ' HTTP ' + ','.join(map(str, sorted(failures))) if failures else ''
+
+	page.on('response', note_failure)
 	try:
 		await page.goto(ORIGIN + '/sign-in', wait_until='domcontentloaded')
 		username = page.get_by_role(
@@ -99,12 +114,13 @@ async def process_page(page: Page, account: AccountConfig, name: str) -> bool:
 		if not SIGN_IN.match(page.url):
 			raise ValueError('Unexpected login destination')
 		step = 'password login'
+		failures.clear()
 		await username.fill(account.email)
 		await password.fill(account.password)
 		await page.get_by_role('button', name=re.compile(r'^(登录|Sign in|Log in)$', re.I)).click()
 		rejected = page.get_by_text(
 			re.compile(
-				r'活跃登录会话数量已达上限|active session limit|密码错误|密码不正确|invalid credentials|incorrect password|用户名或密码|账号或密码',
+				r'会话数量已达上限|active session limit|密码错误|密码不正确|invalid credentials|incorrect password|用户名或密码|账号或密码|请求过于频繁|请稍后再试|too many requests|rate limit',
 				re.I,
 			)
 		)
@@ -117,26 +133,29 @@ async def process_page(page: Page, account: AccountConfig, name: str) -> bool:
 		await home.or_(rejected).first.wait_for(state='visible')
 		if await rejected.first.is_visible():
 			limit = re.search(r'会话数量已达上限|session limit', await rejected.first.inner_text(), re.I)
-			print(f'[FAILED] {name}: ' + ('AUTH_SESSION_LIMIT' if limit else 'Login rejected'))
+			print(f'[FAILED] {name}: ' + ('AUTH_SESSION_LIMIT' if limit else 'Login rejected') + diagnosis())
 			return False
 		if not on_site(page) or SIGN_IN.match(page.url):
 			raise ValueError('Login not confirmed')
 		logged_in = True
 		print(f'[AUTH] {name}: Password login succeeded')
 		step = 'profile check-in'
+		failures.clear()
 		status = await check_today(page, account.email)
 		verified = True
 		print(f'[CHECKIN] {name}: {status} (verified after reload)')
 	except Exception as exc:
-		print(f'[FAILED] {name}: {step} failed ({type(exc).__name__})')
+		print(f'[FAILED] {name}: {step} failed ({type(exc).__name__}){diagnosis()}')
 	finally:
 		if logged_in:
+			failures.clear()
 			try:
 				await sign_out_current(page)
 				signed_out = True
 				print(f'[LOGOUT] {name}: Current device signed out (login page confirmed)')
 			except Exception as exc:
-				print(f'[FAILED] {name}: Current-device logout not confirmed ({type(exc).__name__})')
+				print(f'[FAILED] {name}: Current-device logout not confirmed ({type(exc).__name__}){diagnosis()}')
+		page.remove_listener('response', note_failure)
 	return verified and signed_out
 
 
@@ -151,8 +170,8 @@ async def run_password_checkin(account: AccountConfig, name: str) -> tuple[bool,
 				context = await browser.new_context(
 					locale='zh-CN', accept_downloads=False, viewport={'width': 1440, 'height': 900}
 				)
-				context.set_default_timeout(15000)
-				context.set_default_navigation_timeout(35000)
+				context.set_default_timeout(30000)
+				context.set_default_navigation_timeout(45000)
 				try:
 					result = await process_page(await context.new_page(), account, name)
 				finally:
