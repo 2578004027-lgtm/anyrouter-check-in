@@ -93,12 +93,7 @@ class AppConfig:
 				sign_in_path='/api/user/checkin',
 				check_in_status_path='/api/user/checkin',
 				auth_mode='bearer',
-				user_info_path='/api/user/self',
-				api_user_key='new-api-user',
-				bypass_method='waf_cookies',
-				waf_cookie_names=['acw_tc', 'cdn_sec_tc', 'acw_sc__v2'],
-				use_proxy=False,
-				persist_profile=True,
+				persist_profile=False,
 			),
 			'agentrouter': ProviderConfig(
 				name='agentrouter',
@@ -155,12 +150,12 @@ class AppConfig:
 class AccountConfig:
 	"""账号配置"""
 
-	cookies: dict | str | None
+	cookies: dict | str | None = field(repr=False)
 	api_user: str | None = None
 	provider: str = 'anyrouter'
 	name: str | None = None
 	email: str | None = None
-	password: str | None = None
+	password: str | None = field(default=None, repr=False)
 	access_token: str | None = field(default=None, repr=False)
 
 	@classmethod
@@ -170,13 +165,13 @@ class AccountConfig:
 		name = data.get('name', f'Account {index + 1}')
 
 		return cls(
-			cookies=data.get('cookies'),
+			cookies=None if provider == 'anyrouter' else data.get('cookies'),
 			api_user=data.get('api_user'),
 			provider=provider,
 			name=name if name else None,
 			email=data.get('email'),
 			password=data.get('password'),
-			access_token=data.get('access_token'),
+			access_token=None if provider == 'anyrouter' else data.get('access_token'),
 		)
 
 	def has_login_credentials(self) -> bool:
@@ -213,6 +208,12 @@ def load_accounts_config() -> list[AccountConfig] | None:
 				print(f'ERROR: Account {i + 1} configuration format is incorrect')
 				return None
 
+			if account_dict.get('provider', 'anyrouter') == 'anyrouter':
+				if not all(
+					isinstance(account_dict.get(k), str) and account_dict[k].strip() for k in ('email', 'password')
+				):
+					print(f'ERROR: AnyRouter account {i + 1} needs a username/email and password')
+					return None
 			if 'api_user' not in account_dict:
 				has_login = account_dict.get('email') and account_dict.get('password')
 				has_browser_auth = account_dict.get('email') and (

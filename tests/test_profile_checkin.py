@@ -288,23 +288,25 @@ def test_http_200_without_checked_status_is_failure(profile_api, mode):
 	assert profile_api['posts'] == 1
 
 
-async def test_bearer_without_waf_cookies_can_run(profile_api, monkeypatch):
-	config = AppConfig.load_from_env()
-	config.providers['anyrouter'].bypass_method = None
-	assert (
-		await checkin.check_in_account(
-			AccountConfig(cookies=None, email='fixture', password='fixture-password'), 0, config
-		)
-	)[0]
-
-
-async def test_invalid_old_cookies_do_not_create_a_session(profile_api, monkeypatch):
-	monkeypatch.setattr(checkin, 'prepare_cookies', AsyncMock(return_value={'session': 'old'}))
+async def test_anyrouter_rejects_cookies_without_password(profile_api):
 	result = await checkin.check_in_account(
 		AccountConfig(cookies={'session': 'old'}, api_user='42'), 0, AppConfig.load_from_env()
 	)
 	assert result[0] is False
-	assert profile_api['calls'] == [('GET', '/api/user/self')]
+	assert profile_api['calls'] == []
+
+
+async def test_anyrouter_uses_browser_and_ignores_imports(profile_api, monkeypatch):
+	login = AsyncMock(return_value=(True, None, None))
+	monkeypatch.setattr(checkin, 'run_password_checkin', login)
+	account = AccountConfig.from_dict(
+		{'email': 'fixture', 'password': 'fixture-password', 'cookies': {'session': 'old'}, 'access_token': 'obsolete'},
+		0,
+	)
+	assert account.cookies is None and account.access_token is None
+	assert (await checkin.check_in_account(account, 0, AppConfig.load_from_env()))[0]
+	login.assert_awaited_once_with(account, 'Account 1')
+	assert not profile_api['calls']
 
 
 def test_other_provider_retains_session_protocol(monkeypatch):

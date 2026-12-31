@@ -21,6 +21,7 @@ import httpx
 from cloakbrowser import launch_async
 from dotenv import load_dotenv
 
+from utils.anyrouter import run_password_checkin
 from utils.auth_cache import AuthTokenCache
 from utils.browser import (
 	BrowserLoginResult,
@@ -523,6 +524,12 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
 
+	if account.provider == 'anyrouter':
+		if provider_config.domain != 'https://anyrouter.top':
+			print(f'[FAILED] {account_name}: Unexpected AnyRouter login origin')
+			return False, None, None
+		return await run_password_checkin(account, account_name)
+
 	# 邮箱密码优先
 	all_cookies = None
 	resolved_api_user: str | None = None
@@ -815,6 +822,7 @@ async def main():
 			need_notify = True
 			notification_content.append(f'[FAIL] {account_name} exception: {str(e)[:50]}...')
 
+	print(f'[RESULT] Check-in and cleanup completed: {success_count}/{total_count}')
 	current_balance_hash = generate_balance_hash(current_balances) if current_balances else None
 	if current_balance_hash:
 		if last_balance_hash is None:
@@ -874,7 +882,7 @@ async def main():
 		notify.push_message('AnyRouter Check-in Alert', notify_content, msg_type='text')
 		print('[NOTIFY] Notification sent due to failures or balance changes')
 	else:
-		print('[INFO] All accounts successful and no balance changes detected, notification skipped')
+		print('[INFO] All accounts successful, no notification required')
 
 	sys.exit(0 if total_count > 0 and success_count == total_count else 1)
 

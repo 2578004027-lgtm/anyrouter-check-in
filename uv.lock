@@ -29,6 +29,7 @@ dependencies = [
     { name = "cloakbrowser" },
     { name = "cryptography" },
     { name = "httpx", extra = ["http2"] },
+    { name = "playwright" },
     { name = "python-dotenv" },
 ]
 
@@ -50,6 +51,7 @@ requires-dist = [
     { name = "cloakbrowser", specifier = ">=0.3.0" },
     { name = "cryptography", specifier = ">=46.0.0" },
     { name = "httpx", extras = ["http2"], specifier = ">=0.24.0" },
+    { name = "playwright", specifier = ">=1.55.0" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
 ]
 

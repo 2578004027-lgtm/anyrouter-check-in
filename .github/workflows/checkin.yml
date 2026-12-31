@@ -1,33 +1,29 @@
 name: AnyRouter 自动签到
 concurrency:
-  group: anyrouter-checkin-${{ github.ref }}
+  group: anyrouter-checkin
   cancel-in-progress: false
 on:
   schedule:
     - cron: '0 */6 * * *'
   workflow_dispatch:
     inputs:
-      import_cookies:
-        description: 验证并导入新提供的刷新 Cookie
-        required: false
-        default: false
-        type: boolean
       debug:
-        description: 开启调试模式（截图 artifact、详细日志）
+        description: 开启详细日志（不保存登录截图）
         required: false
         default: false
         type: boolean
 
 jobs:
   checkin:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
     environment: production
     env:
       PYTHONIOENCODING: utf-8
       PYTHONUNBUFFERED: 1
       DEBUG_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.debug == 'true' && 'true' || 'false' }}
-      AUTH_CACHE_PATH: .auth_cache.enc
-      CHECKIN_COOKIE_ONLY: 'true'
     steps:
     - uses: actions/checkout@v6
 
@@ -39,39 +35,28 @@ jobs:
       with:
         python-version: '3.11'
 
-    - name: 缓存 UV 依赖
-      uses: actions/cache@v5
-      id: uv-cache
-      with:
-        path: ~/.cache/uv
-        key: ${{ runner.os }}-uv-${{ hashFiles('pyproject.toml', 'uv.lock') }}
-        restore-keys: |
-          ${{ runner.os }}-uv-
-
     - name: 安装依赖
       run: |
         uv sync --frozen
         echo "✅ 环境初始化完成"
 
-    - name: 安装系统依赖
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y xvfb fonts-noto-color-emoji fonts-freefont-ttf fonts-unifont \
-          fonts-ipafont-gothic fonts-wqy-zenhei fonts-tlwg-loma-otf
+    - name: 安装 Chromium
+      run: uv run --frozen playwright install --with-deps chromium --only-shell
 
-    - name: 缓存 CloakBrowser 二进制
-      uses: actions/cache@v5
-      id: cloakbrowser-cache
-      with:
-        path: ~/.cloakbrowser
-        key: ${{ runner.os }}-cloakbrowser-v1
-        restore-keys: |
-          ${{ runner.os }}-cloakbrowser-
-
-    - name: 安装 CloakBrowser
+    - name: 检查是否需要其他服务商的依赖
+      env:
+        ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}
+      shell: python
       run: |
-        uv run python -m cloakbrowser install
-        echo "✅ CloakBrowser 安装完成"
+        import json, os
+        accounts = json.loads(os.environ['ANYROUTER_ACCOUNTS'])
+        if any(a.get('provider', 'anyrouter') != 'anyrouter' for a in accounts):
+            with open(os.environ['GITHUB_ENV'], 'a') as output:
+                print('ENABLE_OTHER_PROVIDERS=true', file=output)
+
+    - name: 安装其他服务商的浏览器依赖
+      if: env.ENABLE_OTHER_PROVIDERS == 'true'
+      run: uv run --frozen python -m cloakbrowser install
 
     - name: 恢复余额历史缓存
       uses: actions/cache@v5
@@ -82,15 +67,8 @@ jobs:
           balance-hash-${{ github.ref_name }}-
           balance-hash-
 
-    - name: 恢复浏览器 Profile 缓存
-      uses: actions/cache@v5
-      with:
-        path: .browser_profiles
-        key: browser-profiles-${{ runner.os }}-v1
-        restore-keys: |
-          browser-profiles-${{ runner.os }}-
-
-    - name: 配置代理
+    - name: 配置其他服务商的代理
+      if: env.ENABLE_OTHER_PROVIDERS == 'true'
       env:
         PROXY_SUBSCRIPTION_URL: ${{ secrets.PROXY_SUBSCRIPTION_URL }}
         PROXY_TEST_URL: https://www.google.com/generate_204
@@ -98,40 +76,8 @@ jobs:
         PROXY_REQUIRED: false
       run: bash scripts/setup_mihomo_proxy.sh
 
-    - name: 检查登录缓存密钥
+    - name: 执行签到并登出当前设备
       env:
-        AUTH_CACHE_KEY: ${{ secrets.AUTH_CACHE_KEY }}
-      run: |
-        if [ -z "$AUTH_CACHE_KEY" ]; then
-          echo "AUTH_CACHE_KEY is required to reuse login sessions. Configure it before running."
-          exit 1
-        fi
-
-    - name: 恢复加密登录缓存
-      uses: actions/cache/restore@v5
-      with:
-        path: .auth_cache.enc
-        key: auth-tokens-v1-${{ github.ref_name }}-${{ github.run_id }}
-        restore-keys: |
-          auth-tokens-v1-${{ github.ref_name }}-
-
-    - name: 验证并导入刷新 Cookie
-      id: import-cookies
-      if: github.event_name == 'workflow_dispatch' && github.event.inputs.import_cookies == 'true'
-      env:
-        AUTH_CACHE_KEY: ${{ secrets.AUTH_CACHE_KEY }}
-        ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}
-        ANYROUTER_REFRESH_IMPORT: ${{ secrets.ANYROUTER_REFRESH_IMPORT }}
-      run: xvfb-run -a uv run python scripts/import_refresh_cookies.py
-
-    - name: 执行签到
-      if: ${{ !cancelled() && (success() || steps.import-cookies.outcome == 'failure') }}
-      env:
-        AUTH_CACHE_KEY: ${{ secrets.AUTH_CACHE_KEY }}
-        DEBUG_MODE: ${{ env.DEBUG_MODE }}
-        CHECKIN_HEADLESS: false
-        CHECKIN_HUMANIZE: true
-        CHECKIN_WAIT_TIMEOUT_MS: 120000
         ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}
         PROVIDERS: ${{ secrets.PROVIDERS }}
         DINGDING_WEBHOOK: ${{ secrets.DINGDING_WEBHOOK }}
@@ -152,38 +98,10 @@ jobs:
         BARK_KEY: ${{ secrets.BARK_KEY }}
         BARK_SERVER: ${{ secrets.BARK_SERVER }}
       run: |
-        xvfb-run -a --server-args="-screen 0 1920x1080x24" uv run checkin.py
-
-    - name: 保存加密登录缓存
-      if: always() && hashFiles('.auth_cache.enc') != ''
-      uses: actions/cache/save@v5
-      with:
-        path: .auth_cache.enc
-        key: auth-tokens-v1-${{ github.ref_name }}-${{ github.run_id }}
-
-    - name: 上传调试截图
-      if: always() && env.DEBUG_MODE == 'true'
-      env:
-        HTTP_PROXY: ''
-        HTTPS_PROXY: ''
-      uses: actions/upload-artifact@v4
-      with:
-        name: checkin-screenshots-${{ github.run_id }}
-        path: checkin_screenshots/
-        if-no-files-found: warn
-        include-hidden-files: true
-        retention-days: 14
-
-    - name: 保存 Cookie 导入结果
-      if: always() && hashFiles('cookie-import-summary.json') != ''
-      uses: actions/upload-artifact@v4
-      with:
-        name: cookie-import-summary-${{ github.run_id }}
-        path: cookie-import-summary.json
-        retention-days: 14
+        xvfb-run -a uv run --frozen python checkin.py
 
     - name: 停止代理
-      if: always()
+      if: always() && env.ENABLE_OTHER_PROVIDERS == 'true'
       run: bash scripts/stop_mihomo_proxy.sh
 
     - name: 执行结果
@@ -191,7 +109,3 @@ jobs:
       run: |
         echo "签到任务执行完成"
         echo "时间: $(date)"
-        if [ "${DEBUG_MODE}" = "true" ] && [ -d checkin_screenshots ] && [ "$(ls -A checkin_screenshots 2>/dev/null)" ]; then
-          echo "调试截图已上传为 artifact: checkin-screenshots-${{ github.run_id }}"
-          ls -la checkin_screenshots/
-        fi

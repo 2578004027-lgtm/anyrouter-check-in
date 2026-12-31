@@ -20,7 +20,7 @@
 - ✅ 多平台（兼容 NewAPI 与 OneAPI）
 - ✅ 单个/多账号自动签到
 - ✅ 多种机器人通知（可选）
-- ✅ 绕过 WAF 限制
+- ✅ AnyRouter 签到后退出当前登录设备
 
 ## 使用方法
 
@@ -30,43 +30,11 @@
 
 ### 2. 获取账号信息
 
-**AnyRouter 新版（2026-11-30）**：签到位于“个人资料 → 每日签到”。请在账号配置中填写
-`email`（也接受用户名）和 `password`。首次登录后，脚本加密保存 Bearer Token；后续运行先复用并验证会话，
-访问令牌过期时先通过现有 `new_api_refresh` Cookie 调用 `/api/user/auth/refresh` 续期，
-仅在现有登录态明确失效后重新登录。签到调用 `/api/user/checkin`，并查询服务端 `checked_in_today` 确认结果。
-已经签到的账号会跳过提交。网络故障和服务器错误不会创建新会话。
+AnyRouter 每次运行都用账号名（或邮箱）和密码在临时 Chromium 浏览器中登录。每个账号使用独立窗口，忽略导入的 Cookie 和访问令牌，不恢复或保存登录缓存。先核对个人资料，再签到。页面显示当天已签到时跳过提交，重新加载资料页核实结果。
 
-若出现 `AUTH_SESSION_LIMIT`，说明账号的登录会话已满。可以在账户的会话管理中结束不用的旧会话，
-或者直接复用已经登录的浏览器会话：在 `ANYROUTER_ACCOUNTS` 对应账号中填写 `email` 和 `access_token`，
-也支持填写实际有效的 `cookies`（包括 `new_api_refresh`）。脚本会先验证会话属于该账号，再执行签到；无需再次提交密码。
-新版页面可能用 Bearer Token 而非 Cookie，不能将普通防护 Cookie 当作已登录凭据。
+登录成功后，即使签到失败，也会到“安全与访问”选择标有“当前”的设备并确认登出。只有签到状态和退出登录都得到确认才计为成功。不会选择“退出其他会话”。如登录时显示会话数量已满，需从已登录设备处理；本次不重复尝试。浏览器版不会采集登录截图。
 
-GitHub 的 `production` 环境还需配置 `AUTH_CACHE_KEY`，用于加密 `.auth_cache.enc`。可在本机运行：
-
-```sh
-uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())" | gh secret set AUTH_CACHE_KEY --repo OWNER/REPO --env production
-```
-
-密钥保留在 Environment Secret，缓存仅保存认证加密后的内容，令牌不会写入日志。不要把 Cookie、令牌或密钥贴入聊天、Issue 或代码。
-轮换密钥时需同时删除旧加密缓存。工作流按分支串行运行，避免同时登录和覆盖缓存。
-
-以下 Cookie 获取方法仅适用于仍使用 session 认证的其它服务商：
-
-1. **Cookies**: 用于身份验证
-2. **API User**: 用于请求头的 new-api-user 参数（自己配置其它平台时该值需要注意匹配）
-
-#### 获取 Cookies：
-
-1. 打开浏览器，访问 https://anyrouter.top/
-2. 登录你的账户
-3. 打开开发者工具 (F12)
-4. 切换到 "Application" 或 "存储" 选项卡
-5. 找到 "Cookies" 选项
-6. 复制所有 cookies
-
-#### 获取 API User：
-
-按照下方图片教程操作获得。
+本地运行前请执行 `uv sync --frozen` 和 `uv run --frozen playwright install chromium --only-shell`。
 
 ### 3. 设置 GitHub Environment Secret
 
@@ -447,5 +415,3 @@ uv run pytest tests/ --cov=.
 ## 免责声明
 
 本脚本仅用于学习和研究目的，使用前请确保遵守相关网站的使用条款.
-
-定时工作流现已设置 CHECKIN_COOKIE_ONLY=true。仅使用现有 Cookie、缓存令牌和会话续期；Cookie 失效或缓存缺失时停止并报错，不再提交账号密码。手动运行时选择 import_cookies，可从 production 环境的 ANYROUTER_REFRESH_IMPORT 验证新 Cookie 的实际账号归属，再合并至加密缓存；无效值不会覆盖其他账号。
