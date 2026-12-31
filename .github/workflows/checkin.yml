@@ -7,6 +7,11 @@ on:
     - cron: '0 */6 * * *'
   workflow_dispatch:
     inputs:
+      inspect_sessions:
+        description: 核对已有会话的设备列表
+        required: false
+        default: false
+        type: boolean
       import_cookies:
         description: 验证并导入新提供的刷新 Cookie
         required: false
@@ -153,6 +158,13 @@ jobs:
         BARK_SERVER: ${{ secrets.BARK_SERVER }}
       run: |
         xvfb-run -a --server-args="-screen 0 1920x1080x24" uv run checkin.py
+
+    - name: 核对登录设备
+      if: always() && github.event_name == 'workflow_dispatch' && github.event.inputs.inspect_sessions == 'true'
+      env:
+        AUTH_CACHE_KEY: ${{ secrets.AUTH_CACHE_KEY }}
+        ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}
+      run: xvfb-run -a uv run python scripts/inspect_account_sessions.py
 
     - name: 保存加密登录缓存
       if: always() && hashFiles('.auth_cache.enc') != ''
