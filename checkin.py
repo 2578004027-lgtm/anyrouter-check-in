@@ -358,6 +358,11 @@ def authenticate_with_bearer(
 	token_cache: AuthTokenCache | None = None,
 ) -> bool:
 	"""Create a login only when no usable existing session remains."""
+	if os.getenv('CHECKIN_COOKIE_ONLY', '').strip().lower() in ('1', 'true', 'yes', 'on'):
+		print(
+			f'[FAILED] {account_name}: Cookie-only mode requires a valid existing session; password login is disabled'
+		)
+		return False
 	if not account.has_login_credentials():
 		print(
 			f'[FAILED] {account_name}: Bearer login requires email (username also accepted) and password; old session cookies are no longer supported'

@@ -447,3 +447,5 @@ uv run pytest tests/ --cov=.
 ## 免责声明
 
 本脚本仅用于学习和研究目的，使用前请确保遵守相关网站的使用条款.
+
+定时工作流现已设置 CHECKIN_COOKIE_ONLY=true。仅使用现有 Cookie、缓存令牌和会话续期；Cookie 失效或缓存缺失时停止并报错，不再提交账号密码。手动运行时选择 import_cookies，可从 production 环境的 ANYROUTER_REFRESH_IMPORT 验证新 Cookie 的实际账号归属，再合并至加密缓存；无效值不会覆盖其他账号。

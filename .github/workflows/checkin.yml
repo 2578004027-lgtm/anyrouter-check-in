@@ -7,6 +7,11 @@ on:
     - cron: '0 */6 * * *'
   workflow_dispatch:
     inputs:
+      import_cookies:
+        description: 验证并导入新提供的刷新 Cookie
+        required: false
+        default: false
+        type: boolean
       debug:
         description: 开启调试模式（截图 artifact、详细日志）
         required: false
@@ -22,6 +27,7 @@ jobs:
       PYTHONUNBUFFERED: 1
       DEBUG_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.debug == 'true' && 'true' || 'false' }}
       AUTH_CACHE_PATH: .auth_cache.enc
+      CHECKIN_COOKIE_ONLY: 'true'
     steps:
     - uses: actions/checkout@v6
 
@@ -109,7 +115,17 @@ jobs:
         restore-keys: |
           auth-tokens-v1-${{ github.ref_name }}-
 
+    - name: 验证并导入刷新 Cookie
+      id: import-cookies
+      if: github.event_name == 'workflow_dispatch' && github.event.inputs.import_cookies == 'true'
+      env:
+        AUTH_CACHE_KEY: ${{ secrets.AUTH_CACHE_KEY }}
+        ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}
+        ANYROUTER_REFRESH_IMPORT: ${{ secrets.ANYROUTER_REFRESH_IMPORT }}
+      run: xvfb-run -a uv run python scripts/import_refresh_cookies.py
+
     - name: 执行签到
+      if: ${{ !cancelled() && (success() || steps.import-cookies.outcome == 'failure') }}
       env:
         AUTH_CACHE_KEY: ${{ secrets.AUTH_CACHE_KEY }}
         DEBUG_MODE: ${{ env.DEBUG_MODE }}
@@ -156,6 +172,14 @@ jobs:
         path: checkin_screenshots/
         if-no-files-found: warn
         include-hidden-files: true
+        retention-days: 14
+
+    - name: 保存 Cookie 导入结果
+      if: always() && hashFiles('cookie-import-summary.json') != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: cookie-import-summary-${{ github.run_id }}
+        path: cookie-import-summary.json
         retention-days: 14
 
     - name: 停止代理

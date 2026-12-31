@@ -15,6 +15,7 @@ def profile_api(monkeypatch):
 	monkeypatch.delenv('PROVIDERS', raising=False)
 	monkeypatch.delenv('AUTH_CACHE_KEY', raising=False)
 	monkeypatch.delenv('AUTH_CACHE_PATH', raising=False)
+	monkeypatch.delenv('CHECKIN_COOKIE_ONLY', raising=False)
 	state = {'checked': False, 'posts': 0, 'calls': [], 'login': 'valid', 'post': 'valid', 'status': 'valid'}
 
 	def handle(request):
@@ -227,6 +228,30 @@ def test_browser_refresh_cookie_only_works_without_password(profile_api, encrypt
 		account.cookies, account, 'fixture', AppConfig.load_from_env().get_provider('anyrouter')
 	)[0]
 	assert profile_api['calls'][0] == ('POST', '/api/user/auth/refresh')
+	assert ('POST', '/api/user/login') not in profile_api['calls']
+
+
+@pytest.mark.parametrize('existing', ['missing', 'expired_access', 'expired_refresh'])
+def test_cookie_only_never_submits_password_when_session_unusable(profile_api, encrypted_cache, monkeypatch, existing):
+	path, key = encrypted_cache
+	monkeypatch.setenv('CHECKIN_COOKIE_ONLY', 'true')
+	if existing != 'missing':
+		AuthTokenCache(path, key).put(
+			'https://anyrouter.top',
+			'fixture',
+			'expired',
+			refresh_token='invalid-refresh' if existing == 'expired_refresh' else None,
+		)
+	assert run_profile()[0] is False
+	assert ('POST', '/api/user/login') not in profile_api['calls']
+	assert profile_api['posts'] == 0
+
+
+def test_cookie_only_valid_refresh_works_with_password_available(profile_api, encrypted_cache, monkeypatch):
+	path, key = encrypted_cache
+	monkeypatch.setenv('CHECKIN_COOKIE_ONLY', 'true')
+	AuthTokenCache(path, key).put('https://anyrouter.top', 'fixture', 'expired', refresh_token='valid-refresh')
+	assert run_profile()[0] is True
 	assert ('POST', '/api/user/login') not in profile_api['calls']
 
 
